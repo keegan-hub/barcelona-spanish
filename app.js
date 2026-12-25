@@ -1,0 +1,923 @@
+/* Barcelona Spanish: app logic. Plain script, no build step. Content lives in data.js. */
+(function () {
+  'use strict';
+
+  var SETS = window.SETS, FRAMES = window.FRAMES, SOUNDS = window.SOUNDS, TIPS = window.TIPS;
+
+  /* ---------- small helpers ---------- */
+  function $(sel, root) { return (root || document).querySelector(sel); }
+
+  function h(tag, attrs) {
+    var el = document.createElement(tag), k, v, i;
+    if (attrs) {
+      for (k in attrs) {
+        v = attrs[k];
+        if (v == null || v === false) continue;
+        if (k === 'class') el.className = v;
+        else if (k === 'text') el.textContent = v;
+        else if (k.slice(0, 2) === 'on') el.addEventListener(k.slice(2), v);
+        else el.setAttribute(k, v === true ? '' : v);
+      }
+    }
+    for (i = 2; i < arguments.length; i++) add(el, arguments[i]);
+    return el;
+  }
+  function add(el, kid) {
+    if (kid == null || kid === false) return;
+    if (Array.isArray(kid)) { kid.forEach(function (x) { add(el, x); }); return; }
+    el.appendChild(kid.nodeType ? kid : document.createTextNode(String(kid)));
+  }
+
+  var ICONS = {
+    speak: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"/></svg>',
+    star: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="m12 3 2.7 5.6 6.1.8-4.5 4.3 1.1 6.1L12 16.9 6.6 19.8l1.1-6.1L3.2 9.4l6.1-.8z"/></svg>',
+    starOn: '<svg viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="m12 3 2.7 5.6 6.1.8-4.5 4.3 1.1 6.1L12 16.9 6.6 19.8l1.1-6.1L3.2 9.4l6.1-.8z"/></svg>',
+    big: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>',
+    back: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg>'
+  };
+  function icon(name) {
+    var s = document.createElement('span');
+    s.setAttribute('aria-hidden', 'true');
+    s.style.display = 'contents';
+    s.innerHTML = ICONS[name];
+    return s;
+  }
+
+  function slug(s) {
+    return s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+  }
+  function plain(s) { return s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase(); }
+  function rng(seed) {
+    return function () {
+      seed |= 0; seed = seed + 0x6D2B79F5 | 0;
+      var t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+      t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+      return ((t ^ t >>> 14) >>> 0) / 4294967296;
+    };
+  }
+  function shuffle(arr, rnd) {
+    var a = arr.slice(), i, j, t; rnd = rnd || Math.random;
+    for (i = a.length - 1; i > 0; i--) { j = Math.floor(rnd() * (i + 1)); t = a[i]; a[i] = a[j]; a[j] = t; }
+    return a;
+  }
+  function plural(n, one, many) { return n + ' ' + (n === 1 ? one : many); }
+
+  /* ---------- the deck ---------- */
+  var DECK = [], BY = {}, SET_BY = {};
+  SETS.forEach(function (set, si) {
+    SET_BY[set.code] = set;
+    set.cards = set.items.map(function (it, ii) {
+      var c = { id: set.code + '.' + slug(it[0]), es: it[0], pr: it[1], en: it[2], tier: it[3], hook: it[4] || '',
+        set: set, lang: set.lang || 'es-ES', order: it[3] * 100000 + si * 1000 + ii };
+      if (BY[c.id]) console.warn('Duplicate card id', c.id);
+      BY[c.id] = c; DECK.push(c);
+      return c;
+    });
+  });
+  var CORE = DECK.filter(function (c) { return !c.set.bonus; });
+  var MOSAIC = shuffle(CORE, rng(11));
+  var TIER_NAMES = { 1: 'Must-know', 2: 'Useful', 3: 'Nice to have' };
+
+  /* ---------- saved state ---------- */
+  var LS = 'bcn-spanish-v1';
+  var IV = [0, 1, 2, 4, 7, 14];           // days until the next review, by box
+  function blank() { return { v: 1, e: 0, trip: window.TRIP_DEFAULT || '', cards: {}, fav: [], days: {}, auto: true, t: 0 }; }
+  var S = blank();
+  try {
+    var saved = JSON.parse(localStorage.getItem(LS) || 'null');
+    if (saved && saved.v === 1) S = Object.assign(blank(), saved);
+  } catch (e) { /* storage unavailable: run without it */ }
+
+  function today() { var d = new Date(); return Math.floor(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / 864e5); }
+  function dayKey(n) { return new Date(n * 864e5).toISOString().slice(0, 10); }
+  function tripDay() {
+    var m = /^(\d{4})-(\d\d)-(\d\d)$/.exec(S.trip || '');
+    return m ? Math.floor(Date.UTC(+m[1], m[2] - 1, +m[3]) / 864e5) : null;
+  }
+  function box(id) { var c = S.cards[id]; return c ? c[0] : 0; }
+  function dueDay(id) { var c = S.cards[id]; return c ? c[1] : 0; }
+  function readLog() { return S.days[dayKey(today())] || { n: 0, r: 0 }; }
+  function writeLog() { var k = dayKey(today()); return S.days[k] || (S.days[k] = { n: 0, r: 0 }); }
+  function writeLocal() { try { localStorage.setItem(LS, JSON.stringify(S)); } catch (e) { /* ignore */ } }
+  function persist() {
+    S.t = Date.now();
+    var cutoff = dayKey(today() - 120), k;
+    for (k in S.days) if (k < cutoff) delete S.days[k];
+    writeLocal();
+    schedulePush();
+  }
+  function hasProgress() { return Object.keys(S.cards).length > 0 || S.fav.length > 0; }
+
+  /* Progress codes: carry progress between this page's copies (the Claude artifact and the offline app). */
+  var move = { open: false, msg: '' };
+  function exportCode() {
+    return 'BCN1:' + btoa(JSON.stringify({ v: 1, e: S.e, trip: S.trip, cards: S.cards, fav: S.fav, days: S.days, t: S.t }));
+  }
+  function importCode(text) {
+    var m = /BCN1:([A-Za-z0-9+\/=\s]+)/.exec(text || ''), inc, clean = blank(), id, k, c, d;
+    if (!m) return false;
+    try { inc = JSON.parse(atob(m[1].replace(/\s+/g, ''))); } catch (e) { return false; }
+    if (!inc || inc.v !== 1 || !inc.cards || typeof inc.cards !== 'object') return false;
+    clean.e = +inc.e || 0; clean.t = +inc.t || 0;
+    clean.trip = /^\d{4}-\d\d-\d\d$/.test(inc.trip) ? inc.trip : '';
+    for (id in inc.cards) {
+      c = inc.cards[id];
+      if (BY[id] && Array.isArray(c) && isFinite(c[0]) && isFinite(c[1])) clean.cards[id] = [Math.max(0, Math.min(5, c[0] | 0)), c[1] | 0];
+    }
+    if (Array.isArray(inc.fav)) clean.fav = inc.fav.filter(function (x) { return typeof x === 'string' && BY[x]; });
+    for (k in inc.days || {}) {
+      d = inc.days[k];
+      if (/^\d{4}-\d\d-\d\d$/.test(k) && d && isFinite(d.n) && isFinite(d.r)) clean.days[k] = { n: Math.max(0, d.n | 0), r: Math.max(0, d.r | 0) };
+    }
+    if (!clean.trip) clean.trip = S.trip;
+    clean.auto = S.auto;
+    S = mergeState(S, clean);
+    S.auto = clean.auto;
+    persist();
+    return true;
+  }
+
+  function stats(cards) {
+    var t = today(), o = { total: 0, learned: 0, solid: 0, due: 0, fresh: 0 };
+    (cards || CORE).forEach(function (c) {
+      var b = box(c.id); o.total++;
+      if (b >= 1) { o.learned++; if (b >= 3) o.solid++; if (dueDay(c.id) <= t) o.due++; } else o.fresh++;
+    });
+    return o;
+  }
+  function streak() {
+    var d = today(), n = 0;
+    function active(k) { var x = S.days[dayKey(k)]; return !!x && (x.n + x.r) > 0; }
+    if (!active(d)) d--;
+    while (active(d)) { n++; d--; }
+    return n;
+  }
+  /* New phrases still to meet today, paced so the last ones land the day before the trip. */
+  function dailyTarget() {
+    var st = stats(), td = tripDay(), left = td == null ? 14 : td - today() - 1;
+    var per = left > 0 ? Math.ceil((st.fresh + readLog().n) / left) : 30;
+    return Math.max(10, Math.min(30, per));
+  }
+  function quota() { return Math.max(0, Math.min(stats().fresh, dailyTarget() - readLog().n)); }
+  function status(c) { var b = box(c.id); return b === 0 ? 'new' : b >= 3 ? 'solid' : 'learning'; }
+  var STATUS_LABEL = { 'new': 'New', learning: 'Learning', solid: 'Solid' };
+
+  /* ---------- audio ---------- */
+  var A = { tts: null, synth: 'speechSynthesis' in window };
+  function audioOK() { return !!(A.tts || A.synth); }
+  function markAudio() { document.body.classList.toggle('no-audio', !audioOK()); }
+  function sayable(t) { return t.replace(/…/g, ' ').replace(/\s*\/\s*/g, '. ').replace(/\s+/g, ' ').trim(); }
+  function speak(text, lang, slow) {
+    text = sayable(text); lang = lang || 'es-ES';
+    if (!text) return;
+    if (A.tts) {
+      A.tts.speak(text, { language: lang, rate: slow ? 0.75 : 1 }).catch(function (err) {
+        if (err && err.code === 'not_granted') { A.tts = null; markAudio(); }
+      });
+      return;
+    }
+    if (!A.synth) return;
+    try {
+      var u = new SpeechSynthesisUtterance(text), vs = speechSynthesis.getVoices();
+      /* Phones list novelty voices beside the natural ones, so take a known natural voice when there is one. */
+      var pick = function (l) {
+        var exact = vs.filter(function (x) { return x.lang.replace('_', '-') === l; });
+        var pool = exact.length ? exact : vs.filter(function (x) { return x.lang.slice(0, 2) === l.slice(0, 2); });
+        return pool.filter(function (x) { return /m[oó]nica|marisol|jorge|montse|google|microsoft/i.test(x.name); })[0] ||
+               pool.filter(function (x) { return !/eddy|flo|grandma|grandpa|reed|rocko|sandy|shelley/i.test(x.name); })[0] ||
+               pool[0];
+      };
+      var v = pick(lang);
+      /* No Catalan voice on this device: a Spanish voice is far closer than the default one. */
+      if (!v && vs.length && lang !== 'es-ES') { lang = 'es-ES'; v = pick(lang); }
+      u.lang = lang; if (v) u.voice = v;
+      u.rate = slow ? 0.6 : 0.9;
+      speechSynthesis.cancel(); speechSynthesis.speak(u);
+    } catch (e) { /* no voice: the written guide is still there */ }
+  }
+  function speakBtn(card, cls) {
+    return h('button', { 'class': (cls || 'icon-btn') + ' speak', type: 'button', 'aria-label': 'Listen: ' + card.es,
+      onclick: function (e) { e.stopPropagation(); speak(card.es, card.lang); } }, icon('speak'));
+  }
+
+  /* ---------- sync to the viewer's own Claude account (when the page is opened on claude.ai) ---------- */
+  var docRef = null, remoteReady = false, pushTimer = null, pushing = false, dirty = false, syncLabel = 'Progress is saved on this device.';
+  function sig(s) { return JSON.stringify([s.e, s.trip, s.cards, (s.fav || []).slice().sort(), s.days]); }
+  function mergeState(a, b) {
+    if ((a.e || 0) !== (b.e || 0)) return (a.e || 0) > (b.e || 0) ? a : Object.assign(blank(), b);
+    var newer = (a.t || 0) >= (b.t || 0) ? a : b, m = blank(), id, x, y, k;
+    m.e = a.e || 0; m.trip = newer.trip; m.auto = a.auto; m.fav = (newer.fav || []).slice(); m.t = Math.max(a.t || 0, b.t || 0);
+    for (id in a.cards) m.cards[id] = a.cards[id];
+    for (id in b.cards) {
+      x = m.cards[id]; y = b.cards[id];
+      if (!x || y[1] > x[1] || (y[1] === x[1] && y[0] > x[0])) m.cards[id] = y;
+    }
+    for (k in a.days) m.days[k] = { n: a.days[k].n, r: a.days[k].r };
+    for (k in b.days) {
+      x = m.days[k];
+      m.days[k] = x ? { n: Math.max(x.n, b.days[k].n), r: Math.max(x.r, b.days[k].r) } : { n: b.days[k].n, r: b.days[k].r };
+    }
+    return m;
+  }
+  function setSync(text) {
+    syncLabel = text;
+    var el = $('#sync-note'); if (el) el.textContent = text;
+  }
+  function pull() {
+    if (!docRef) return Promise.resolve();
+    return docRef.get().then(function (snap) {
+      var cached = !!(snap.metadata && snap.metadata.fromCache), remote = null, before;
+      if (snap.exists) {
+        try { remote = JSON.parse(snap.data().s); } catch (e) { remote = null; }
+        if (remote && remote.v === 1) {
+          before = sig(S);
+          S = mergeState(S, remote);
+          writeLocal();
+          remoteReady = true;
+          setSync('Progress is saved to your Claude account and follows you across devices.');
+          if (sig(S) !== before && !sess) render();
+          if (sig(S) !== sig(Object.assign(blank(), remote))) schedulePush();
+        }
+      } else if (!cached) {
+        remoteReady = true;
+        setSync('Progress is saved to your Claude account and follows you across devices.');
+        if (hasProgress()) schedulePush();
+      }
+    }).catch(function () { /* stay local */ });
+  }
+  function schedulePush() {
+    if (!docRef || !remoteReady) return;
+    dirty = true;
+    clearTimeout(pushTimer);
+    pushTimer = setTimeout(push, 1500);
+  }
+  function push() {
+    if (pushing || !dirty || !docRef) return;
+    pushing = true; dirty = false;
+    docRef.set({ s: JSON.stringify(S), t: S.t }).catch(function () {
+      setSync('Progress is saved on this device. Syncing will retry.');
+    }).then(function () { pushing = false; if (dirty) schedulePush(); });
+  }
+  function initPlatform() {
+    var use = window.claude && window.claude.use;
+    if (!use) return;
+    window.claude.use('tts').then(function (t) { if (t) { A.tts = t; markAudio(); } }).catch(function () {});
+    Promise.all([window.claude.use('db'), window.claude.use('user')]).then(function (r) {
+      if (!r[0] || !r[1]) return null;
+      return r[1].id().then(function (id) {
+        if (!id) return;
+        docRef = r[0].doc('data/users/' + id + '/progress');
+        document.addEventListener('visibilitychange', function () {
+          if (document.hidden) { if (dirty) { clearTimeout(pushTimer); push(); } } else pull();
+        });
+        return pull();
+      });
+    }).catch(function () {});
+  }
+
+  /* ---------- favourites + show-it-big ---------- */
+  function isFav(id) { return S.fav.indexOf(id) >= 0; }
+  function favBtn(card) {
+    var b = h('button', { 'class': 'icon-btn plain', type: 'button', 'aria-pressed': isFav(card.id) ? 'true' : 'false',
+      'aria-label': 'Save to favourites: ' + card.es, title: 'Favourite',
+      onclick: function (e) {
+        e.stopPropagation();
+        var i = S.fav.indexOf(card.id);
+        if (i >= 0) S.fav.splice(i, 1); else S.fav.push(card.id);
+        persist();
+        b.setAttribute('aria-pressed', isFav(card.id) ? 'true' : 'false');
+        b.textContent = ''; b.appendChild(icon(isFav(card.id) ? 'starOn' : 'star'));
+      } }, icon(isFav(card.id) ? 'starOn' : 'star'));
+    return b;
+  }
+  var shown = null;
+  function showBig(card) {
+    shown = card;
+    $('#show-es').textContent = card.es;
+    $('#show-es').setAttribute('lang', card.lang === 'ca-ES' ? 'ca' : 'es');
+    $('#show-pr').textContent = card.pr;
+    $('#show-en').textContent = card.en;
+    var d = $('#show');
+    if (d.showModal) d.showModal(); else d.setAttribute('open', '');
+  }
+  $('#show-say').addEventListener('click', function () { if (shown) speak(shown.es, shown.lang); });
+  $('#show-slow').addEventListener('click', function () { if (shown) speak(shown.es, shown.lang, true); });
+  $('#show-close').addEventListener('click', function () { var d = $('#show'); if (d.close) d.close(); else d.removeAttribute('open'); });
+
+  function phraseRow(card, opts) {
+    opts = opts || {};
+    var st = status(card);
+    return h('li', { 'class': 'row' },
+      speakBtn(card),
+      h('div', null,
+        h('button', { 'class': 'row-open', type: 'button', title: 'Show it big', onclick: function () { showBig(card); } },
+          h('div', { 'class': 'es', lang: card.lang === 'ca-ES' ? 'ca' : 'es' }, card.es),
+          h('div', { 'class': 'pr' }, card.pr),
+          h('div', { 'class': 'en' }, card.en, opts.status && !card.set.bonus ? [' ', h('span', { 'class': 'tag ' + st }, STATUS_LABEL[st])] : null)),
+        opts.hook && card.hook ? h('div', { 'class': 'hook' }, card.hook) : null),
+      h('div', { 'class': 'row-side' },
+        favBtn(card),
+        h('button', { 'class': 'icon-btn plain', type: 'button', 'aria-label': 'Show it big: ' + card.es, title: 'Show it big',
+          onclick: function () { showBig(card); } }, icon('big'))));
+  }
+  function progressBar(st, hue) {
+    var bar = h('div', { 'class': 'bar', role: 'img', 'aria-label': st.learned + ' of ' + st.total + ' learned' },
+      h('i', { 'class': 'solid', style: 'width:' + (st.solid / st.total * 100) + '%' }),
+      h('i', { 'class': 'learning', style: 'width:' + ((st.learned - st.solid) / st.total * 100) + '%' }));
+    if (hue) bar.style.setProperty('--hue', 'var(--t-' + hue + ')');
+    return bar;
+  }
+
+  /* ---------- the progress mosaic ---------- */
+  var mosaicPlayed = false, mosaicRaf = 0;
+  function drawMosaic(cv, t) {
+    var W = cv.clientWidth; if (!W) return;
+    var N = MOSAIC.length, cols = Math.max(10, Math.round(W / (W < 420 ? 14 : 21))), rows = Math.ceil(N / cols);
+    var cw = W / cols, H = Math.round(rows * cw), ch = H / rows, dpr = window.devicePixelRatio || 1;
+    cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); cv.style.height = H + 'px';
+    var ctx = cv.getContext('2d'), css = getComputedStyle(document.documentElement), rnd = rng(7), P = [], i, j, k;
+    function col(n) { return css.getPropertyValue(n).trim(); }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = col('--grout'); ctx.fillRect(0, 0, W, H);
+    for (j = 0; j <= rows; j++) {
+      P[j] = [];
+      for (i = 0; i <= cols; i++) {
+        P[j][i] = [i * cw + (i === 0 || i === cols ? 0 : (rnd() - 0.5) * cw * 0.6),
+                   j * ch + (j === 0 || j === rows ? 0 : (rnd() - 0.5) * ch * 0.6)];
+      }
+    }
+    var empty = col('--tile-empty');
+    for (k = 0; k < cols * rows; k++) {
+      i = k % cols; j = (k / cols) | 0;
+      var q = [P[j][i], P[j][i + 1], P[j + 1][i + 1], P[j + 1][i]];
+      var cx = (q[0][0] + q[1][0] + q[2][0] + q[3][0]) / 4, cy = (q[0][1] + q[1][1] + q[2][1] + q[3][1]) / 4;
+      var card = MOSAIC[k], b = card ? box(card.id) : 0, reveal = 1;
+      ctx.beginPath();
+      q.forEach(function (p, n) {
+        var dx = cx - p[0], dy = cy - p[1], d = Math.sqrt(dx * dx + dy * dy) || 1, x = p[0] + dx / d * 1.3, y = p[1] + dy / d * 1.3;
+        if (n) ctx.lineTo(x, y); else ctx.moveTo(x, y);
+      });
+      ctx.closePath();
+      ctx.globalAlpha = 1; ctx.fillStyle = empty; ctx.fill();
+      if (b > 0) {
+        if (t < 1) reveal = Math.max(0, Math.min(1, (t - (k / (cols * rows)) * 0.7) / 0.3));
+        ctx.globalAlpha = (b >= 3 ? 1 : 0.45) * reveal;
+        ctx.fillStyle = col('--t-' + card.set.hue); ctx.fill();
+      }
+    }
+    ctx.globalAlpha = 1;
+  }
+  function paintMosaic(animate) {
+    var cv = $('#mosaic'); if (!cv) return;
+    cancelAnimationFrame(mosaicRaf);
+    var calm = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (!animate || calm) { drawMosaic(cv, 1); return; }
+    var start = performance.now();
+    (function frame(now) {
+      var t = Math.min(1, (now - start) / 900);
+      if (!cv.isConnected) return;
+      drawMosaic(cv, t);
+      if (t < 1) mosaicRaf = requestAnimationFrame(frame);
+    })(start);
+  }
+  window.addEventListener('resize', function () { paintMosaic(false); });
+  if (window.matchMedia) {
+    var mq = window.matchMedia('(prefers-color-scheme: dark)');
+    if (mq.addEventListener) mq.addEventListener('change', function () { paintMosaic(false); });
+  }
+  new MutationObserver(function () { paintMosaic(false); }).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+
+  /* ---------- sessions ---------- */
+  var sess = null;
+  function buildQueue(cards, mode) {
+    var fresh = cards.filter(function (c) { return box(c.id) === 0; });
+    var old = shuffle(cards.filter(function (c) { return box(c.id) > 0; }));
+    var q = [], oi = 0, i, k, chunk;
+    function review() { q.push({ c: old[oi++], kind: 'quiz', miss: 0, mode: mode }); }
+    for (k = 0; k < 4 && oi < old.length; k++) review();
+    for (i = 0; i < fresh.length; i += 4) {
+      chunk = fresh.slice(i, i + 4);
+      chunk.forEach(function (c) { q.push({ c: c, kind: 'intro' }); });
+      shuffle(chunk).forEach(function (c) { q.push({ c: c, kind: 'quiz', miss: 0, mode: mode }); });
+      for (k = 0; k < 3 && oi < old.length; k++) review();
+    }
+    while (oi < old.length) review();
+    return q;
+  }
+  function begin(cards, mode, title) {
+    sess = { queue: buildQueue(cards, mode), i: 0, title: title, settled: 0, firstRight: 0, newDone: 0, revDone: 0, phase: null };
+    if (location.hash !== '#practice') location.hash = '#practice'; else render();
+    window.scrollTo(0, 0);
+  }
+  function startToday(extra) {
+    var t = today();
+    var due = CORE.filter(function (c) { return box(c.id) > 0 && dueDay(c.id) <= t; })
+      .sort(function (a, b) { return dueDay(a.id) - dueDay(b.id); }).slice(0, 40);
+    var fresh = CORE.filter(function (c) { return box(c.id) === 0; })
+      .sort(function (a, b) { return a.order - b.order; }).slice(0, quota() + (extra || 0));
+    begin(due.concat(fresh), 'mix', "Today's session");
+  }
+  function deckCards(deck) {
+    if (deck === 'must') return CORE.filter(function (c) { return c.tier === 1; });
+    if (deck === 'learned') return CORE.filter(function (c) { return box(c.id) > 0; });
+    if (deck === 'fav') return DECK.filter(function (c) { return isFav(c.id); });
+    return SET_BY[deck] ? SET_BY[deck].cards : [];
+  }
+  function startFree(deck, mode, title) {
+    var t = today(), pool = deckCards(deck);
+    function rank(c) { var b = box(c.id); return b > 0 && dueDay(c.id) <= t ? 0 : b > 0 ? 1 : 2; }
+    var picked = shuffle(pool).sort(function (a, b) { return rank(a) - rank(b) || (rank(a) === 2 ? a.order - b.order : box(a.id) - box(b.id)); }).slice(0, 12);
+    if (!picked.length) return false;
+    begin(picked, mode, title);
+    return true;
+  }
+  function modeFor(it) {
+    var m = it.mode, b = box(it.c.id);
+    if (!m || m === 'mix') m = b <= 0 ? 'pick-en' : b === 1 ? 'pick-es' : b === 2 ? 'listen' : 'recall';
+    if (m === 'pick') m = b <= 1 && !it.miss ? 'pick-en' : 'pick-es';
+    if (m === 'listen' && !audioOK()) m = 'pick-en';
+    return m;
+  }
+  function settle(it, correct) {
+    var c = it.c, t = today(), b = box(c.id), nb;
+    if (!correct) {
+      sess.queue.splice(Math.min(sess.i + 4, sess.queue.length), 0, { c: c, kind: 'quiz', miss: it.miss + 1, mode: it.mode });
+      return;
+    }
+    if (c.set.bonus) { nb = it.miss ? 1 : Math.min(b + 1, 5); S.cards[c.id] = [Math.max(nb, 1), t + IV[Math.max(nb, 1)]]; }
+    else if (b === 0) { S.cards[c.id] = [1, t + 1]; writeLog().n++; sess.newDone++; }
+    else { nb = it.miss ? 1 : Math.min(b + 1, 5); S.cards[c.id] = [nb, t + IV[nb]]; writeLog().r++; sess.revDone++; }
+    if (!it.miss) sess.firstRight++;
+    sess.settled++;
+    persist();
+  }
+  function nextItem() { sess.i++; sess.phase = null; render(); window.scrollTo(0, 0); }
+  function distractors(card, field) {
+    var seen = {}, out = [];
+    seen[card[field]] = 1; seen[card.en] = 1;
+    function take(pool) {
+      shuffle(pool).forEach(function (c) {
+        if (out.length < 3 && c.id !== card.id && !seen[c[field]] && !seen[c.en]) { seen[c[field]] = 1; seen[c.en] = 1; out.push(c); }
+      });
+    }
+    take(card.set.cards.filter(function (c) { return Math.abs(c.tier - card.tier) <= 1; }));
+    take(card.set.cards);
+    take(CORE);
+    return out;
+  }
+
+  function answerBlock(card) {
+    return h('div', { 'class': 'answer' },
+      speakBtn(card),
+      h('div', null,
+        h('div', { 'class': 'es', lang: card.lang === 'ca-ES' ? 'ca' : 'es' }, card.es),
+        h('div', { 'class': 'pr' }, card.pr),
+        h('div', null, card.en),
+        card.hook ? h('div', { 'class': 'hook', style: 'margin-top:8px' }, card.hook) : null));
+  }
+
+  function renderSessionItem(root) {
+    var it = sess.queue[sess.i];
+    if (!it) { renderSummary(root); return; }
+    var c = it.c, total = sess.queue.length, card, mode;
+    var top = h('div', { 'class': 'sess-top' },
+      h('span', { 'class': 'small num' }, (sess.i + 1) + ' of ' + total),
+      h('div', { 'class': 'bar', role: 'img', 'aria-label': 'Session progress' }, h('i', { 'class': 'solid', style: 'width:' + (sess.i / total * 100) + '%' })),
+      h('button', { 'class': 'btn quiet', type: 'button', onclick: function () { sess = null; render(); } }, 'End'));
+    var autoToggle = audioOK() ? h('label', { 'class': 'toggle' },
+      h('input', { type: 'checkbox', id: 'auto-audio', checked: S.auto ? true : null,
+        onchange: function (e) { S.auto = e.target.checked; persist(); } }), 'Play audio automatically') : null;
+
+    if (it.kind === 'intro') {
+      card = h('div', { 'class': 'card', tabindex: '-1' },
+        h('div', { 'class': 'prompt' }, 'New phrase · ' + c.set.name),
+        h('div', { 'class': 'es big', lang: 'es' }, c.es),
+        h('div', { 'class': 'pr', style: 'font-size:20px' }, c.pr),
+        h('div', { 'class': 'mid' }, c.en),
+        c.hook ? h('div', { 'class': 'hook' }, c.hook) : null,
+        h('div', { 'class': 'btn-row' },
+          h('button', { 'class': 'btn speak', type: 'button', onclick: function () { speak(c.es, c.lang); } }, icon('speak'), 'Listen'),
+          h('button', { 'class': 'btn speak', type: 'button', onclick: function () { speak(c.es, c.lang, true); } }, 'Slowly'),
+          h('button', { 'class': 'btn primary', type: 'button', 'data-primary': true, onclick: nextItem }, 'Say it out loud, then next')));
+      root.appendChild(h('div', { 'class': 'sess' }, top, card, autoToggle));
+      if (S.auto) speak(c.es, c.lang);
+      card.focus({ preventScroll: true });
+      return;
+    }
+
+    mode = modeFor(it);
+    if (mode === 'recall') {
+      var revealed = sess.phase === 'revealed';
+      card = h('div', { 'class': 'card', tabindex: '-1' },
+        h('div', { 'class': 'prompt' }, 'Say it in Spanish'),
+        h('div', { 'class': 'mid' }, c.en),
+        revealed ? answerBlock(c) : null,
+        revealed
+          ? h('div', { 'class': 'btn-row' },
+              h('button', { 'class': 'btn', type: 'button', onclick: function () { settle(it, false); nextItem(); } }, 'Not yet'),
+              h('button', { 'class': 'btn primary', type: 'button', 'data-primary': true, onclick: function () { settle(it, true); nextItem(); } }, 'I knew it'))
+          : h('div', { 'class': 'btn-row' },
+              h('button', { 'class': 'btn primary', type: 'button', 'data-primary': true,
+                onclick: function () { sess.phase = 'revealed'; render(); if (S.auto) speak(c.es, c.lang); } }, 'Show the answer')));
+      root.appendChild(h('div', { 'class': 'sess' }, top, card, autoToggle));
+      card.focus({ preventScroll: true });
+      return;
+    }
+
+    var toEs = mode === 'pick-es', field = toEs ? 'es' : 'en';
+    if (!it.opts) it.opts = shuffle(distractors(c, field).concat([c]));
+    var answered = false, feedback = h('div', { 'aria-live': 'polite' });
+    var optBtns = it.opts.map(function (o, n) {
+      return h('button', { 'class': 'opt' + (toEs ? ' es-opt' : ''), type: 'button', 'data-key': String(n + 1),
+        onclick: function () { choose(o, optBtns[n]); } }, h('kbd', null, String(n + 1)), h('span', toEs ? { lang: 'es' } : null, o[field]));
+    });
+    function choose(o, btn) {
+      if (answered) return; answered = true;
+      var ok = o.id === c.id;
+      optBtns.forEach(function (b, n) {
+        b.disabled = true;
+        if (it.opts[n].id === c.id) b.classList.add('right');
+      });
+      if (!ok) btn.classList.add('wrong');
+      settle(it, ok);
+      feedback.appendChild(h('p', { 'class': 'verdict ' + (ok ? 'ok' : 'no') }, ok ? 'Correct.' : 'Not quite. It comes round again in a moment.'));
+      feedback.appendChild(answerBlock(c));
+      var nx = h('button', { 'class': 'btn primary', type: 'button', 'data-primary': true, style: 'margin-top:16px', onclick: nextItem }, 'Next');
+      feedback.appendChild(nx);
+      if (S.auto && mode !== 'listen') speak(c.es, c.lang);
+      nx.focus({ preventScroll: true });
+    }
+    var head;
+    if (mode === 'listen') {
+      head = [h('div', { 'class': 'prompt' }, 'Listen. What does it mean?'),
+        h('div', { 'class': 'btn-row' },
+          h('button', { 'class': 'btn big speak', type: 'button', onclick: function () { speak(c.es, c.lang); } }, icon('speak'), 'Play'),
+          h('button', { 'class': 'btn speak', type: 'button', onclick: function () { speak(c.es, c.lang, true); } }, 'Slowly'))];
+    } else if (toEs) {
+      head = [h('div', { 'class': 'prompt' }, 'Which is the Spanish for'), h('div', { 'class': 'mid' }, c.en)];
+    } else {
+      head = [h('div', { 'class': 'prompt' }, 'What does it mean?'),
+        h('div', { style: 'display:flex;gap:14px;align-items:center' }, speakBtn(c),
+          h('div', null, h('div', { 'class': 'es big', lang: 'es' }, c.es), h('div', { 'class': 'pr' }, c.pr)))];
+    }
+    card = h('div', { 'class': 'card', tabindex: '-1' }, head, h('div', { 'class': 'opts' }, optBtns), feedback);
+    root.appendChild(h('div', { 'class': 'sess' }, top, card, autoToggle));
+    if (mode === 'listen') speak(c.es, c.lang);
+    card.focus({ preventScroll: true });
+  }
+
+  function renderSummary(root) {
+    var s = sess, pct = s.settled ? Math.round(s.firstRight / s.settled * 100) : 0, st = stats();
+    var more = st.fresh > 0;
+    root.appendChild(h('div', { 'class': 'sess' },
+      h('div', { 'class': 'card', tabindex: '-1' },
+        h('div', { 'class': 'prompt' }, s.title),
+        h('h1', { lang: 'es' }, '¡Muy bien!'),
+        h('p', { 'class': 'lede' }, s.settled
+          ? plural(s.newDone, 'new phrase', 'new phrases') + ' learned and ' + plural(s.revDone, 'review', 'reviews') + ' done. You got ' + pct + '% right first time.'
+          : 'Nothing to mark this time.'),
+        h('div', { 'class': 'stats' },
+          h('div', { 'class': 'stat' }, h('b', null, String(st.learned)), h('span', null, 'of ' + st.total + ' learned')),
+          h('div', { 'class': 'stat' }, h('b', null, String(st.solid)), h('span', null, 'solid')),
+          h('div', { 'class': 'stat' }, h('b', null, String(streak())), h('span', null, 'day streak'))),
+        h('div', { 'class': 'btn-row' },
+          h('button', { 'class': 'btn primary', type: 'button', 'data-primary': true, onclick: function () { sess = null; location.hash = '#today'; } }, 'See the mosaic'),
+          more ? h('button', { 'class': 'btn', type: 'button', onclick: function () { sess = null; startToday(5); } }, 'Learn 5 more') : null))));
+  }
+
+  /* ---------- views ---------- */
+  function sessionPitch() {
+    var st = stats(), q = quota(), mins = Math.max(1, Math.round((q * 40 + Math.min(st.due, 40) * 12) / 60));
+    if (q === 0 && st.due === 0) {
+      return { head: st.fresh === 0 && st.learned ? 'Every phrase learned. Nothing due today.' : "Today's phrases are done.",
+        lede: st.fresh ? 'Come back tomorrow for the next batch, or keep going now.' : 'Reviews come back as they fall due. Keep the phrasebook handy.',
+        cta: st.fresh ? 'Learn 5 more' : null, extra: 5 };
+    }
+    return { head: (q ? plural(q, 'new phrase', 'new phrases') : 'No new phrases') + ' today' + (st.due ? ', ' + st.due + ' to review.' : '.'),
+      lede: 'About ' + plural(mins, 'minute', 'minutes') + '. ' + (q ? 'Must-knows come first, so every session counts even if you stop early.' : 'Reviews are what make the phrases stick.'),
+      cta: "Start today's session", extra: 0 };
+  }
+  function tripLine() {
+    var td = tripDay(), d = td == null ? null : td - today();
+    if (d == null) return 'Set your trip date';
+    if (d > 1) return d + ' days to Barcelona';
+    if (d === 1) return 'Barcelona tomorrow';
+    if (d > -15) return 'You are in Barcelona';
+    return 'Trip date has passed';
+  }
+
+  function renderToday(root) {
+    var st = stats(), pitch = sessionPitch();
+    var dateBox = h('span', { hidden: true },
+      h('label', { 'class': 'vh', 'for': 'trip-date' }, 'Trip start date'),
+      h('input', { type: 'date', id: 'trip-date', value: S.trip || '',
+        onchange: function (e) { S.trip = e.target.value; persist(); render(); } }));
+    var hero = h('section', { 'class': 'hero' },
+      h('div', { 'class': 'hero-main' },
+        h('div', { 'class': 'trip' },
+          h('span', { 'class': 'eyebrow' }, tripLine()),
+          h('button', { 'class': 'btn quiet', type: 'button', style: 'font-size:14px;padding:2px 6px',
+            onclick: function (e) { dateBox.hidden = !dateBox.hidden; if (!dateBox.hidden) $('#trip-date').focus(); } }, 'Change date'),
+          dateBox),
+        h('h1', null, pitch.head),
+        h('p', { 'class': 'lede' }, pitch.lede),
+        pitch.cta ? h('button', { 'class': 'btn primary big', type: 'button', onclick: function () { startToday(pitch.extra); } }, pitch.cta) : null,
+        h('div', { 'class': 'stats' },
+          h('div', { 'class': 'stat' }, h('b', null, String(st.learned)), h('span', null, 'of ' + st.total + ' learned')),
+          h('div', { 'class': 'stat' }, h('b', null, String(st.solid)), h('span', null, 'solid')),
+          h('div', { 'class': 'stat' }, h('b', null, String(streak())), h('span', null, 'day streak')))),
+      h('div', { 'class': 'mosaic-box' },
+        h('canvas', { id: 'mosaic', role: 'img', 'aria-label': 'Progress mosaic: ' + st.learned + ' of ' + st.total + ' tiles coloured in' }),
+        h('p', { 'class': 'small' }, 'One tile per phrase. Each takes its colour when you learn it, the way Gaudí built his walls from broken tile.'),
+        h('div', { 'class': 'legend' },
+          h('span', null, h('i'), 'Not met yet'),
+          h('span', { 'class': 'l2' }, h('i'), 'Learning'),
+          h('span', { 'class': 'l3' }, h('i'), 'Solid'))));
+    root.appendChild(hero);
+
+    var musts = CORE.filter(function (c) { return c.tier === 1 && c.es.length > 6 && c.es.indexOf('…') < 0; });
+    var carry = musts[today() % musts.length];
+    root.appendChild(h('section', null,
+      h('div', { 'class': 'panel carry' },
+        speakBtn(carry),
+        h('div', null,
+          h('div', { 'class': 'eyebrow' }, 'Phrase to carry today'),
+          h('div', { 'class': 'es', lang: 'es', style: 'margin-top:6px' }, carry.es),
+          h('div', { 'class': 'pr', style: 'margin-top:6px' }, carry.pr),
+          h('div', { 'class': 'en' }, carry.en)),
+        h('button', { 'class': 'btn', type: 'button', onclick: function () { showBig(carry); } }, icon('big'), 'Show it big'))));
+
+    root.appendChild(h('section', null,
+      h('h2', null, 'Your sets'),
+      setGrid()));
+
+    var armed = false;
+    var reset = h('button', { 'class': 'btn quiet', type: 'button', style: 'font-size:14px',
+      onclick: function () {
+        if (!armed) { armed = true; reset.textContent = 'Tap again to erase all progress'; setTimeout(function () { armed = false; reset.textContent = 'Reset progress'; }, 4000); return; }
+        var keep = { trip: S.trip, auto: S.auto };
+        S = blank(); S.e = Date.now(); S.trip = keep.trip; S.auto = keep.auto;
+        persist(); render();
+      } }, 'Reset progress');
+    var codeBox = h('textarea', { 'class': 'field code', id: 'progress-code', rows: '3', placeholder: 'Paste a progress code here',
+      autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false' });
+    var moveNote = h('p', { 'class': 'small', 'aria-live': 'polite' }, move.msg);
+    var movePanel = h('div', { 'class': 'panel stack', hidden: move.open ? null : true, style: 'margin-top:14px' },
+      h('h3', null, 'Move progress to another device'),
+      h('p', { 'class': 'small' }, 'On the device that has your progress, copy the code. On the other one, paste it in the box and load it. Loading keeps the better result for each phrase, so nothing is lost.'),
+      h('label', { 'class': 'vh', 'for': 'progress-code' }, 'Progress code'),
+      codeBox,
+      h('div', { 'class': 'btn-row' },
+        h('button', { 'class': 'btn', type: 'button', onclick: function () {
+          var code = exportCode();
+          codeBox.value = code;
+          function fallback() { codeBox.focus(); codeBox.select(); moveNote.textContent = 'Copy the code from the box, then paste it on the other device.'; }
+          try {
+            navigator.clipboard.writeText(code).then(function () { moveNote.textContent = 'Code copied. Paste it on the other device and load it.'; }, fallback);
+          } catch (e) { fallback(); }
+        } }, 'Copy my progress code'),
+        h('button', { 'class': 'btn primary', type: 'button', onclick: function () {
+          if (!codeBox.value.trim()) { moveNote.textContent = 'Paste a progress code in the box first.'; return; }
+          if (!importCode(codeBox.value)) { moveNote.textContent = 'That code did not load. Copy it again from the other device, all of it, and paste it here.'; return; }
+          move.msg = 'Progress loaded: ' + stats().learned + ' phrases learned.';
+          render();
+        } }, 'Load pasted code')),
+      moveNote);
+    root.appendChild(h('div', { 'class': 'foot' }, h('span', { id: 'sync-note' }, syncLabel),
+      h('span', { 'class': 'btn-row' },
+        h('button', { 'class': 'btn quiet', type: 'button', style: 'font-size:14px',
+          onclick: function () { move.open = !move.open; move.msg = ''; moveNote.textContent = ''; movePanel.hidden = !move.open; if (move.open) codeBox.focus(); } }, 'Move progress'),
+        reset)));
+    root.appendChild(movePanel);
+
+    paintMosaic(!mosaicPlayed);
+    mosaicPlayed = true;
+  }
+
+  function setGrid() {
+    return h('div', { 'class': 'sets' }, SETS.map(function (set) {
+      var st = stats(set.cards);
+      var a = h('a', { 'class': 'set', href: '#learn-' + set.code },
+        h('h3', null, set.name),
+        h('p', null, set.blurb),
+        set.bonus
+          ? h('div', { 'class': 'meta' }, h('span', null, plural(st.total, 'phrase', 'phrases')), h('span', null, 'Optional extra'))
+          : [h('div', { 'class': 'meta' }, h('span', { 'class': 'num' }, st.learned + ' of ' + st.total + ' learned'), st.due ? h('span', null, st.due + ' due') : null),
+             progressBar(st, set.hue)]);
+      a.style.setProperty('--hue', 'var(--t-' + set.hue + ')');
+      return a;
+    }));
+  }
+
+  function renderLearn(root, sub) {
+    var set = SET_BY[sub];
+    if (!set) {
+      root.appendChild(h('section', null,
+        h('h1', null, 'Learn by situation'),
+        h('p', { 'class': 'lede', style: 'margin-top:12px' }, CORE.length + ' words and phrases in ' + (SETS.length - 1) + ' sets, plus a short Catalan extra. Open a set to read, listen and practise it. New to Spanish? Read the ',
+          h('a', { href: '#basics' }, 'sound guide'), ' first. It takes five minutes.'),
+        setGrid()));
+      return;
+    }
+    var st = stats(set.cards);
+    root.appendChild(h('section', null,
+      h('a', { 'class': 'btn quiet', href: '#learn', style: 'margin-left:-10px' }, icon('back'), 'All sets'),
+      h('h1', { style: 'margin-top:6px' }, set.name),
+      h('p', { 'class': 'lede', style: 'margin-top:10px' }, set.blurb + (set.bonus ? ' These are not part of the daily session.' : '')),
+      h('div', { 'class': 'btn-row', style: 'margin-top:18px' },
+        h('button', { 'class': 'btn primary', type: 'button', onclick: function () { startFree(set.code, 'mix', set.name); } }, 'Practise this set'),
+        set.bonus ? null : h('span', { 'class': 'small num' }, st.learned + ' of ' + st.total + ' learned'))));
+    [1, 2, 3].forEach(function (tier) {
+      var cards = set.cards.filter(function (c) { return c.tier === tier; });
+      if (!cards.length) return;
+      root.appendChild(h('div', { 'class': 'group-h' }, h('h2', null, TIER_NAMES[tier]), h('span', null, plural(cards.length, 'phrase', 'phrases'))));
+      root.appendChild(h('ul', { 'class': 'rows' }, cards.map(function (c) { return phraseRow(c, { hook: true, status: true }); })));
+    });
+  }
+
+  var freePick = { deck: 'must', mode: 'mix' };
+  function renderPractice(root) {
+    if (sess) { renderSessionItem(root); return; }
+    var pitch = sessionPitch(), note = h('p', { 'class': 'small', 'aria-live': 'polite' });
+    var deckSel = h('select', { 'class': 'field', id: 'deck', onchange: function (e) { freePick.deck = e.target.value; } },
+      [['must', 'Must-knows only'], ['learned', "Everything I've learned"], ['fav', 'My favourites']].concat(SETS.map(function (s) { return [s.code, s.name]; }))
+        .map(function (o) { return h('option', { value: o[0], selected: freePick.deck === o[0] ? true : null }, o[1]); }));
+    var modes = [['mix', 'Mixed', 'The app picks what fits each phrase'], ['pick', 'Multiple choice', 'Tap the right answer'],
+      ['recall', 'Flashcards', 'Say it, then check yourself']];
+    if (audioOK()) modes.push(['listen', 'Listening', 'Hear it, pick the meaning']);
+    root.appendChild(h('section', null,
+      h('h1', null, 'Practice'),
+      h('div', { 'class': 'two', style: 'margin-top:22px' },
+        h('div', { 'class': 'panel stack' },
+          h('h2', null, "Today's session"),
+          h('p', { 'class': 'lede' }, pitch.head + ' ' + pitch.lede),
+          pitch.cta ? h('button', { 'class': 'btn primary big', type: 'button', onclick: function () { startToday(pitch.extra); } }, pitch.cta) : null),
+        h('div', { 'class': 'panel stack' },
+          h('h2', null, 'Free practice'),
+          h('div', null, h('label', { 'class': 'lab', 'for': 'deck' }, 'What to practise'), deckSel),
+          h('fieldset', { style: 'border:0;padding:0;margin:0;width:100%' },
+            h('legend', { 'class': 'lab' }, 'How'),
+            h('div', { 'class': 'modes' }, modes.map(function (m) {
+              return h('label', { 'class': 'mode' },
+                h('input', { type: 'radio', name: 'mode', id: 'mode-' + m[0], value: m[0], checked: freePick.mode === m[0] ? true : null,
+                  onchange: function () { freePick.mode = m[0]; } }),
+                h('span', null, h('b', null, m[1]), h('small', null, m[2])));
+            }))),
+          h('button', { 'class': 'btn primary', type: 'button', onclick: function () {
+            var label = deckSel.options[deckSel.selectedIndex].text;
+            if (!startFree(freePick.deck, freePick.mode, label)) note.textContent = freePick.deck === 'fav' ? 'No favourites yet. Star a phrase in the phrasebook first.' : 'Nothing in that deck yet. Do a daily session first.';
+          } }, 'Start 12 questions'),
+          note))));
+  }
+
+  var pb = { q: '', set: 'all' };
+  function pbCards() {
+    var q = plain(pb.q.trim());
+    return DECK.filter(function (c) {
+      if (pb.set === 'fav' ? !isFav(c.id) : pb.set === 'must' ? !(c.tier === 1 && !c.set.bonus) : pb.set !== 'all' && c.set.code !== pb.set) return false;
+      return !q || plain(c.es).indexOf(q) >= 0 || plain(c.en).indexOf(q) >= 0;
+    });
+  }
+  function renderPhrasebook(root) {
+    var list = h('ul', { 'class': 'rows', id: 'pb-list' }), count = h('p', { 'class': 'small', 'aria-live': 'polite' });
+    function fill() {
+      var cards = pbCards();
+      list.textContent = '';
+      cards.forEach(function (c) { list.appendChild(phraseRow(c, {})); });
+      count.textContent = cards.length ? plural(cards.length, 'phrase', 'phrases') + '. Tap one to show it big.' :
+        (pb.set === 'fav' && !pb.q ? 'No favourites yet. Tap the star on any phrase to keep it here.' : 'Nothing matches. Try the English word, or a shorter search.');
+    }
+    var chipDefs = [['all', 'All'], ['fav', 'Favourites'], ['must', 'Must-knows']].concat(SETS.map(function (s) { return [s.code, s.name]; }));
+    var chips = h('div', { 'class': 'chips scroll', role: 'group', 'aria-label': 'Filter phrases' }, chipDefs.map(function (d) {
+      return h('button', { 'class': 'chip', type: 'button', 'aria-pressed': pb.set === d[0] ? 'true' : 'false',
+        onclick: function (e) {
+          pb.set = d[0];
+          Array.prototype.forEach.call(chips.children, function (b) { b.setAttribute('aria-pressed', 'false'); });
+          e.currentTarget.setAttribute('aria-pressed', 'true');
+          fill();
+        } }, d[1]);
+    }));
+    root.appendChild(h('section', null,
+      h('h1', null, 'Phrasebook'),
+      h('p', { 'class': 'lede', style: 'margin:12px 0 18px' }, 'For the trip itself. Search in English or Spanish, then show the phrase big on your screen or let the phone say it.'),
+      h('label', { 'class': 'vh', 'for': 'pb-search' }, 'Search phrases'),
+      h('input', { 'class': 'field', type: 'search', id: 'pb-search', placeholder: 'Search: bill, beer, where, gracias…', value: pb.q, autocomplete: 'off',
+        oninput: function (e) { pb.q = e.target.value; fill(); } }),
+      h('div', { style: 'margin:14px 0 10px' }, chips),
+      count, list));
+    fill();
+  }
+
+  var build = { f: 0, e: 0 };
+  function renderBasics(root) {
+    root.appendChild(h('section', null,
+      h('h1', null, 'The basics'),
+      h('p', { 'class': 'lede', style: 'margin-top:12px' }, 'Spanish is spelled the way it sounds. Learn these ten rules and you can read any word in the app out loud.')));
+
+    root.appendChild(h('section', null,
+      h('h2', null, 'How Spain Spanish sounds'),
+      h('div', { style: 'margin-top:12px;border-top:1px solid var(--line)' }, SOUNDS.map(function (s) {
+        var c = { es: s[2], lang: 'es-ES' };
+        return h('div', { 'class': 'sound' },
+          speakBtn(c),
+          h('div', { 'class': 'letters' }, s[0]),
+          h('div', { 'class': 'what' }, s[1],
+            h('div', { 'class': 'ex' }, h('span', { 'class': 'es', lang: 'es' }, s[2]), ' ', h('span', { 'class': 'pr' }, s[3] + ' · ' + s[4]))));
+      }))));
+
+    var builder = h('div', { 'class': 'builder' });
+    function drawBuilder() {
+      var f = FRAMES[build.f], e = f.ends[build.e] || f.ends[0];
+      var es = f.es + ' ' + e[0] + (f.q ? '?' : '.'), en = f.en + ' ' + e[2] + (f.q ? '?' : '.');
+      var card = { es: es, pr: f.pr + ' ' + e[1], en: en, lang: 'es-ES' };
+      builder.textContent = '';
+      add(builder, [
+        h('div', null, h('div', { 'class': 'lab' }, '1. Pick an opening'),
+          h('div', { 'class': 'chips', role: 'group', 'aria-label': 'Sentence opening' }, FRAMES.map(function (fr, i) {
+            return h('button', { 'class': 'chip', type: 'button', lang: 'es', 'aria-pressed': i === build.f ? 'true' : 'false',
+              onclick: function () { build.f = i; build.e = 0; drawBuilder(); } }, fr.es + '…' + (fr.q ? '?' : ''));
+          }))),
+        h('div', null, h('div', { 'class': 'lab' }, '2. Pick an ending'),
+          h('div', { 'class': 'chips', role: 'group', 'aria-label': 'Sentence ending' }, f.ends.map(function (en2, i) {
+            return h('button', { 'class': 'chip', type: 'button', 'aria-pressed': i === build.e ? 'true' : 'false',
+              onclick: function () { build.e = i; drawBuilder(); } }, en2[2]);
+          }))),
+        h('div', { 'class': 'result', 'aria-live': 'polite' },
+          speakBtn(card),
+          h('div', { style: 'flex:1;min-width:0' },
+            h('div', { 'class': 'es', lang: 'es' }, es),
+            h('div', { 'class': 'pr', style: 'margin-top:6px' }, card.pr),
+            h('div', null, en)),
+          h('button', { 'class': 'icon-btn plain', type: 'button', 'aria-label': 'Show it big', title: 'Show it big', onclick: function () { showBig(card); } }, icon('big')))
+      ]);
+    }
+    drawBuilder();
+    var combos = FRAMES.reduce(function (n, f) { return n + f.ends.length; }, 0);
+    root.appendChild(h('section', null,
+      h('h2', null, 'Build a sentence'),
+      h('p', { 'class': 'lede', style: 'margin:8px 0 16px' }, 'Seven openings do most of the work. Learn them once and every noun you know becomes a sentence. There are ' + combos + ' here to try.'),
+      h('div', { 'class': 'panel' }, builder)));
+
+    root.appendChild(h('section', null,
+      h('h2', null, 'Numbers past 15'),
+      h('div', { 'class': 'prose', style: 'margin-top:10px;display:flex;flex-direction:column;gap:8px' },
+        h('p', null, h('b', null, '16 to 19: '), 'dieci + the number. Dieciséis, diecisiete, dieciocho, diecinueve.'),
+        h('p', null, h('b', null, '21 to 29: '), 'veinti + the number. Veintiuno, veintidós, veinticinco.'),
+        h('p', null, h('b', null, '31 and up: '), 'tens, then "y", then the number. Treinta y uno, cuarenta y cinco.'),
+        h('p', null, h('b', null, 'Prices: '), '€12.50 is "doce con cincuenta". If you miss it, look at the till or ask "¿Puede escribirlo?"'))));
+
+    root.appendChild(h('section', null,
+      h('h2', null, 'Barcelona know-how'),
+      h('div', { 'class': 'tips', style: 'margin-top:16px' }, TIPS.map(function (t) {
+        return h('div', { 'class': 'tip' }, h('h3', null, t[0]), h('p', null, t[1]),
+          t[2] ? h('a', { href: t[2], target: '_blank', rel: 'noopener' }, t[3]) : null);
+      }))));
+  }
+
+  /* ---------- routing ---------- */
+  var VIEWS = { today: renderToday, learn: renderLearn, practice: renderPractice, phrasebook: renderPhrasebook, basics: renderBasics };
+  function route() {
+    var raw = (location.hash || '#today').slice(1), i = raw.indexOf('-');
+    var v = i < 0 ? raw : raw.slice(0, i);
+    return VIEWS[v] ? { v: v, sub: i < 0 ? '' : raw.slice(i + 1) } : { v: 'today', sub: '' };
+  }
+  function render() {
+    var r = route(), root = $('#view');
+    Array.prototype.forEach.call(document.querySelectorAll('.tabs a'), function (a) {
+      if (a.getAttribute('data-tab') === r.v) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
+    });
+    root.textContent = '';
+    VIEWS[r.v](root, r.sub);
+  }
+  window.addEventListener('hashchange', function () { render(); window.scrollTo(0, 0); });
+
+  document.addEventListener('keydown', function (e) {
+    if (!sess || route().v !== 'practice' || $('#show').open || e.metaKey || e.ctrlKey || e.altKey) return;
+    if (e.target.closest && e.target.closest('input,select,textarea')) return;
+    var b;
+    if (/^[1-4]$/.test(e.key)) { b = $('[data-key="' + e.key + '"]'); if (b && !b.disabled) { b.click(); e.preventDefault(); } }
+    else if (e.key === 'Enter' && !(e.target.closest && e.target.closest('button,a'))) { b = $('[data-primary]'); if (b) { b.click(); e.preventDefault(); } }
+  });
+
+  /* A Markdown export should carry the whole phrasebook, not just the rows on screen. */
+  window.addEventListener('claude:export', function (e) {
+    if (!e.detail || !e.detail.setRows || !$('#pb-list')) return;
+    e.detail.setRows('#pb-list', DECK.map(function (c) {
+      return { Spanish: c.es, 'How to say it': c.pr, English: c.en, Set: c.set.name, Favourite: isFav(c.id) ? 'yes' : '' };
+    }));
+  });
+
+  if (A.synth && speechSynthesis.getVoices) speechSynthesis.getVoices();
+  markAudio();
+  render();
+  if (document.fonts && document.fonts.ready) document.fonts.ready.then(function () { paintMosaic(false); });
+  initPlatform();
+
+  /* The offline build (see build_offline.py) ships a manifest and sw.js; the Claude artifact has neither. */
+  if ('serviceWorker' in navigator && document.querySelector('link[rel="manifest"]')) {
+    navigator.serviceWorker.register('sw.js').catch(function () {});
+    navigator.serviceWorker.ready.then(function () {
+      setSync('Ready to use with no connection. Progress is saved on this device.');
+    }).catch(function () {});
+  }
+})();
