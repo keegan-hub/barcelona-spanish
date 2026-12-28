@@ -34,7 +34,8 @@
     starOn: '<svg viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="m12 3 2.7 5.6 6.1.8-4.5 4.3 1.1 6.1L12 16.9 6.6 19.8l1.1-6.1L3.2 9.4l6.1-.8z"/></svg>',
     big: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>',
     back: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg>',
-    x: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>'
+    x: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>',
+    mic: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3z"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>'
   };
   function icon(name) {
     var s = document.createElement('span');
@@ -285,6 +286,7 @@
     function liveKnown(s) { T.sample = s || null; T.ready = true; if (route().v === 'translate' && T.refresh) T.refresh(); }
     if (!use) return;
     window.claude.use('sample').then(liveKnown, function () { liveKnown(null); });
+    window.claude.use('dictation').then(voiceInit, function () {});
     window.claude.use('tts').then(function (t) { if (t) { A.tts = t; markAudio(); } }).catch(function () {});
     Promise.all([window.claude.use('db'), window.claude.use('user')]).then(function (r) {
       if (!r[0] || !r[1]) return null;
@@ -1025,15 +1027,104 @@
   }
   function trStop() { if (T.ctl && T.ctl.abort) T.ctl.abort(); T.ctl = null; T.busy = false; }
 
+  /* Voice input for the translator. Two routes, whichever this view has:
+     Claude's dictation (a Chrome tab on claude.ai, or the desktop app), or the browser's own speech recognition
+     (Chrome and Safari tabs, which is also what the offline copy uses). Neither runs inside the Claude phone apps;
+     there the microphone key on the phone's keyboard does the same job, and the tip under the box says so. */
+  var V = { dict: null, Rec: window.SpeechRecognition || window.webkitSpeechRecognition || null, rec: null,
+    on: false, live: false, quiet: false, fin: '', part: '', lang: '', noEs: false, note: '' };
+  function voiceOK() { return !!(V.dict || V.Rec); }
+  function voiceDraw() { if (route().v === 'translate' && T.refresh) T.refresh(); }
+  function voiceShow() {
+    if (!V.on) return;
+    T.q = (V.fin + V.part).replace(/^\s+/, '');
+    var el = $('#tr-in'); if (el) el.value = T.q;
+  }
+  function voiceFail(code) {
+    if (code === 'not_granted') { V.dict = null; V.Rec = null; V.note = 'Voice input is switched off for this page. Type it instead.'; }
+    else if (code === 'unavailable') {
+      if (V.lang) { V.noEs = true; V.note = 'Voice input does not take Spanish here. Type it instead.'; }
+      else V.dict = null;
+    }
+    else if (code === 'rec_denied') V.Rec = null;
+    else if (code === 'rate_limited') V.note = 'Voice input is busy. Try again in a moment.';
+    else if (code === 'upstream_error' || code === 'audio-capture') V.note = 'The microphone did not start. Check it is allowed for this page, then try again.';
+    else if (code === 'no-speech') V.note = 'Nothing was heard. Tap Speak and try again.';
+    else if (code === 'network') V.note = 'Voice input needs a connection here. Type it instead.';
+  }
+  function voiceEnd() {
+    if (!V.live) return;
+    var quiet = V.quiet;
+    V.live = false; V.on = false; V.quiet = false; V.rec = null; V.part = '';
+    voiceDraw();
+    if (!quiet && !V.note && T.q.trim() && route().v === 'translate') translate();
+  }
+  function voiceInit(d) {
+    if (!d) return;
+    V.dict = d;
+    d.onPartial(function (e) { V.part = (e && e.text) || ''; voiceShow(); });
+    d.onFinal(function (e) { V.fin += (e && e.text) || ''; V.part = ''; voiceShow(); });
+    d.onState(function (e) { if (e && e.state === 'idle') { voiceFail(e.reason); voiceEnd(); } });
+    voiceDraw();
+  }
+  /* Called straight from the tap, with nothing awaited first: both routes insist on that. */
+  function voiceStart() {
+    var es = T.dir === 'i', r, err = '';
+    if (V.on || !voiceOK()) return;
+    trStop();
+    V.fin = ''; V.part = ''; V.note = ''; V.quiet = false; V.lang = '';
+    T.q = ''; T.res = null; T.msg = '';
+    if ($('#tr-in')) $('#tr-in').value = '';
+    if (V.dict) {
+      if (es && V.noEs) { V.note = 'Voice input does not take Spanish here. Type it instead.'; voiceDraw(); return; }
+      V.lang = es ? 'es' : '';
+      V.on = V.live = true;
+      V.dict.start(es ? { language: 'es' } : undefined).catch(function (e) { voiceFail(e && e.code); voiceEnd(); });
+      voiceDraw();
+      return;
+    }
+    try {
+      r = new V.Rec();
+      r.lang = es ? 'es-ES' : (/^en/i.test(navigator.language || '') ? navigator.language : 'en-US');
+      r.interimResults = true; r.continuous = false; r.maxAlternatives = 1;
+      r.onresult = function (ev) {
+        var fin = '', part = '', i;
+        for (i = 0; i < ev.results.length; i++) { if (ev.results[i].isFinal) fin += ev.results[i][0].transcript; else part += ev.results[i][0].transcript; }
+        V.fin = fin; V.part = part; voiceShow();
+      };
+      r.onerror = function (ev) { err = (ev && ev.error) || ''; };
+      r.onend = function () {
+        if (V.rec !== r) return;
+        voiceFail(err === 'not-allowed' || err === 'service-not-allowed' ? 'rec_denied' : err);
+        voiceEnd();
+      };
+      V.rec = r; V.on = V.live = true;
+      r.start();
+    } catch (e) { V.rec = null; V.on = V.live = false; V.Rec = null; }
+    voiceDraw();
+  }
+  /* quiet: the person took over by typing or left the page, so do not translate what was heard. */
+  function voiceStop(quiet) {
+    if (!V.live) return;
+    if (quiet) { V.quiet = true; V.on = false; }
+    if (V.rec) { try { V.rec.stop(); } catch (e) { voiceEnd(); } }
+    else if (V.dict) V.dict.stop().then(voiceEnd, voiceEnd);
+    else voiceEnd();
+  }
+
   function renderTranslate(root) {
     var DIRS = [['o', 'To Spanish'], ['i', 'To English']];
     var HOLD = { o: 'Type it in English: Is there a pharmacy near here?', i: 'Type the Spanish or Catalan you saw or heard: Tancat per vacances' };
     var out = h('div', { 'aria-live': 'polite' }), near = h('div'), hist = h('div'), hint = h('p', { 'class': 'small' });
+    var vnote = h('p', { 'class': 'small', 'aria-live': 'polite' }), micLabel = h('span', null, 'Speak');
+    var mic = h('button', { 'class': 'btn mic', type: 'button', 'aria-pressed': 'false',
+      onclick: function () { if (V.on) voiceStop(); else voiceStart(); } }, icon('mic'), micLabel);
     var input = h('textarea', { 'class': 'field', id: 'tr-in', rows: '2', maxlength: '300', autocomplete: 'off', enterkeyhint: 'go', placeholder: HOLD[T.dir],
       oninput: function (e) {
+        if (V.live) voiceStop(true);
         T.q = e.target.value;
         if (T.busy) trStop();
-        T.res = null; T.msg = '';
+        T.res = null; T.msg = ''; V.note = '';
         draw();
       },
       onkeydown: function (e) { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); translate(); } } });
@@ -1092,7 +1183,7 @@
           return h('li', { 'class': 'row' },
             speakBtn(card),
             h('button', { 'class': 'row-open', type: 'button', title: 'Open this translation',
-              onclick: function () { trStop(); T.dir = e.d; T.q = e.q; T.res = e; T.msg = ''; render(); window.scrollTo(0, 0); } },
+              onclick: function () { voiceStop(true); trStop(); V.note = ''; T.dir = e.d; T.q = e.q; T.res = e; T.msg = ''; render(); window.scrollTo(0, 0); } },
               h('div', { 'class': 'es', lang: card.lang === 'ca-ES' ? 'ca' : 'es' }, card.es),
               card.pr ? h('div', { 'class': 'pr' }, card.pr) : null,
               h('div', { 'class': 'en' }, card.en)),
@@ -1105,13 +1196,20 @@
     function draw() {
       hint.textContent = T.ready && !T.sample ? 'Live translation runs when this app is open in Claude with a connection. Here you have your saved translations and the phrasebook.' : '';
       hint.hidden = !hint.textContent;
+      mic.hidden = !voiceOK();
+      mic.setAttribute('aria-pressed', V.on ? 'true' : 'false');
+      mic.setAttribute('aria-label', V.on ? 'Stop listening' : 'Speak instead of typing');
+      micLabel.textContent = V.on ? 'Stop' : 'Speak';
+      vnote.textContent = V.on ? 'Listening for ' + (T.dir === 'i' ? 'Spanish' : 'English') + '. It translates when you stop.' :
+        V.note || (voiceOK() ? '' : 'To speak instead of typing here, tap the microphone key on your phone keyboard.');
+      vnote.hidden = !vnote.textContent;
       go.disabled = T.busy;
       go.textContent = T.busy ? 'Translating…' : 'Translate';
       drawOut(); drawNear(); drawHist();
     }
     var chips = h('div', { 'class': 'chips', role: 'group', 'aria-label': 'Direction' }, DIRS.map(function (d) {
       return h('button', { 'class': 'chip', type: 'button', 'aria-pressed': T.dir === d[0] ? 'true' : 'false',
-        onclick: function () { if (T.dir === d[0]) return; trStop(); T.dir = d[0]; T.q = ''; T.res = null; T.msg = ''; render(); $('#tr-in').focus(); } }, d[1]);
+        onclick: function () { if (T.dir === d[0]) return; voiceStop(true); trStop(); V.note = ''; T.dir = d[0]; T.q = ''; T.res = null; T.msg = ''; render(); $('#tr-in').focus(); } }, d[1]);
     }));
     var go = h('button', { 'class': 'btn primary', type: 'button', onclick: translate }, 'Translate');
     T.refresh = draw;
@@ -1124,9 +1222,9 @@
       h('div', { 'class': 'tr-form' },
         h('label', { 'class': 'vh', 'for': 'tr-in' }, T.dir === 'o' ? 'English to translate' : 'Spanish or Catalan to translate'),
         input,
-        h('div', { 'class': 'btn-row' }, go,
-          h('button', { 'class': 'btn quiet', type: 'button', onclick: function () { trStop(); T.q = ''; T.res = null; T.msg = ''; input.value = ''; draw(); input.focus(); } }, 'Clear')),
-        hint),
+        h('div', { 'class': 'btn-row' }, go, mic,
+          h('button', { 'class': 'btn quiet', type: 'button', onclick: function () { voiceStop(true); trStop(); V.note = ''; T.q = ''; T.res = null; T.msg = ''; input.value = ''; draw(); input.focus(); } }, 'Clear')),
+        vnote, hint),
       out, near));
     root.appendChild(h('section', null, hist));
     draw();
@@ -1141,6 +1239,7 @@
   }
   function render() {
     var r = route(), root = $('#view');
+    if (V.live && r.v !== 'translate') voiceStop(true);
     Array.prototype.forEach.call(document.querySelectorAll('.tabs a'), function (a) {
       if (a.getAttribute('data-tab') === r.v) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
     });
