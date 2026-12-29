@@ -818,7 +818,7 @@
     if (!set) {
       root.appendChild(h('section', null,
         h('h1', null, 'Learn by situation'),
-        h('p', { 'class': 'lede', style: 'margin-top:12px' }, CORE.length + ' words and phrases in ' + SETS.filter(function (x) { return !x.bonus; }).length + ' sets for the daily session, plus ' + (DECK.length - CORE.length) + ' optional extras: casual chat, slang and Catalan. Open a set to read, listen and practise it. New to Spanish? Read the ',
+        h('p', { 'class': 'lede', style: 'margin-top:12px' }, CORE.length + ' words and phrases in ' + SETS.filter(function (x) { return !x.bonus; }).length + ' sets for the daily session, plus ' + (DECK.length - CORE.length) + ' optional extras: casual chat, ordering food and drinks, small talk, slang and Catalan. Open a set to read, listen and practise it. New to Spanish? Read the ',
           h('a', { href: '#basics' }, 'sound guide'), ' first. It takes five minutes.'),
         setGrid()));
       return;
